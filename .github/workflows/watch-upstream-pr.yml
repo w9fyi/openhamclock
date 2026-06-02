@@ -1,0 +1,116 @@
+name: Watch upstream PR #1051
+
+on:
+  schedule:
+    # Run every 6 hours
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+jobs:
+  check-pr:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      contents: read
+
+    steps:
+      - name: Fetch upstream PR activity
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PR=$(gh api repos/accius/openhamclock/pulls/1051 \
+            --jq '{state: .state, merged: .merged, updated_at: .updated_at, title: .title, url: .html_url}')
+
+          STATE=$(echo "$PR" | jq -r '.state')
+          MERGED=$(echo "$PR" | jq -r '.merged')
+          UPDATED=$(echo "$PR" | jq -r '.updated_at')
+          URL=$(echo "$PR" | jq -r '.url')
+
+          echo "state=$STATE" >> "$GITHUB_OUTPUT"
+          echo "merged=$MERGED" >> "$GITHUB_OUTPUT"
+          echo "updated_at=$UPDATED" >> "$GITHUB_OUTPUT"
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+
+          # Collect new comments and reviews since 6h ago
+          SINCE=$(date -u -d '7 hours ago' '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null \
+            || date -u -v-7H '+%Y-%m-%dT%H:%M:%SZ')
+
+          COMMENTS=$(gh api \
+            "repos/accius/openhamclock/issues/1051/comments?since=${SINCE}" \
+            --jq '[.[] | {author: .user.login, body: .body, url: .html_url}]')
+
+          REVIEWS=$(gh api \
+            "repos/accius/openhamclock/pulls/1051/reviews" \
+            --jq --arg since "$SINCE" \
+            '[.[] | select(.submitted_at >= $since) | {author: .user.login, state: .state, body: .body, url: .html_url}]')
+
+          COMMENT_COUNT=$(echo "$COMMENTS" | jq 'length')
+          REVIEW_COUNT=$(echo "$REVIEWS" | jq 'length')
+
+          echo "comment_count=$COMMENT_COUNT" >> "$GITHUB_OUTPUT"
+          echo "review_count=$REVIEW_COUNT" >> "$GITHUB_OUTPUT"
+
+          # Encode summaries for the issue body (strip control chars)
+          COMMENTS_SUMMARY=$(echo "$COMMENTS" | jq -r \
+            '.[] | "- **\(.author):** \(.body | .[0:200]) — \(.url)"' \
+            | head -20 | sed 's/\r//g' || true)
+          REVIEWS_SUMMARY=$(echo "$REVIEWS" | jq -r \
+            '.[] | "- **\(.author)** [\(.state)]: \(.body | .[0:200]) — \(.url)"' \
+            | head -10 | sed 's/\r//g' || true)
+
+          # Write to files to avoid env var length limits
+          echo "$COMMENTS_SUMMARY" > /tmp/comments.txt
+          echo "$REVIEWS_SUMMARY"  > /tmp/reviews.txt
+
+      - name: Open notification issue if there is activity or a state change
+        if: >
+          steps.pr.outputs.state == 'closed' ||
+          steps.pr.outputs.merged == 'true' ||
+          steps.pr.outputs.comment_count != '0' ||
+          steps.pr.outputs.review_count != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_STATE: ${{ steps.pr.outputs.state }}
+          PR_MERGED: ${{ steps.pr.outputs.merged }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+          COMMENT_COUNT: ${{ steps.pr.outputs.comment_count }}
+          REVIEW_COUNT: ${{ steps.pr.outputs.review_count }}
+        run: |
+          if [ "$PR_MERGED" = "true" ]; then
+            HEADLINE="✅ PR #1051 was MERGED"
+            LABEL="pr-merged"
+          elif [ "$PR_STATE" = "closed" ]; then
+            HEADLINE="❌ PR #1051 was CLOSED (not merged)"
+            LABEL="pr-closed"
+          else
+            HEADLINE="💬 New activity on PR #1051 ($COMMENT_COUNT comment(s), $REVIEW_COUNT review(s))"
+            LABEL="pr-activity"
+          fi
+
+          COMMENTS_BODY=$(cat /tmp/comments.txt)
+          REVIEWS_BODY=$(cat /tmp/reviews.txt)
+
+          BODY="## $HEADLINE
+
+**PR:** $PR_URL
+
+### New Comments (last 7h)
+${COMMENTS_BODY:-_None_}
+
+### New Reviews (last 7h)
+${REVIEWS_BODY:-_None_}
+
+---
+_Automated watch — [upstream PR #1051](https://github.com/accius/openhamclock/pull/1051)_"
+
+          gh issue create \
+            --repo w9fyi/openhamclock \
+            --title "$HEADLINE" \
+            --body "$BODY" \
+            --label "upstream-pr-watch" \
+        || echo "Could not create label — posting without label" && \
+          gh issue create \
+            --repo w9fyi/openhamclock \
+            --title "$HEADLINE" \
+            --body "$BODY"
